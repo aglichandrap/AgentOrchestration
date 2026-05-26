@@ -1,5 +1,28 @@
+import asyncio
 import pytest
-from src.orchestrator.scheduler import TaskScheduler
+from unittest.mock import AsyncMock
+from src.orchestrator.scheduler import TaskScheduler, PriorityQueue
+
+
+class TestPriorityQueue:
+    def setup_method(self):
+        self.pq = PriorityQueue()
+
+    def test_push_pop_order(self):
+        self.pq.push("low", priority=1)
+        self.pq.push("high", priority=10)
+        self.pq.push("medium", priority=5)
+        assert self.pq.pop() == "high"
+        assert self.pq.pop() == "medium"
+        assert self.pq.pop() == "low"
+
+    def test_pop_empty(self):
+        assert self.pq.pop() is None
+
+    def test_peek(self):
+        self.pq.push("item", priority=5)
+        assert self.pq.peek() == "item"
+        assert len(self.pq) == 1
 
 
 class TestTaskScheduler:
@@ -12,7 +35,6 @@ class TestTaskScheduler:
 
     def test_dequeue_task(self):
         self.scheduler.enqueue({"type": "test", "payload": {"data": 1}})
-        import asyncio
         task = asyncio.run(self.scheduler.dequeue())
         assert task is not None
         assert task["type"] == "test"
@@ -20,136 +42,142 @@ class TestTaskScheduler:
     def test_enqueue_multiple_priorities(self):
         self.scheduler.enqueue({"type": "low"}, priority=1)
         self.scheduler.enqueue({"type": "high"}, priority=10)
-        import asyncio
         task = asyncio.run(self.scheduler.dequeue())
         assert task["type"] == "high"
 
     def test_complete_task(self):
         self.scheduler.enqueue({"type": "test"})
-        import asyncio
         task = asyncio.run(self.scheduler.dequeue())
         assert self.scheduler.complete(task["id"])
 
     def test_fail_task_with_retry(self):
         self.scheduler.enqueue({"type": "test"})
-        import asyncio
         task = asyncio.run(self.scheduler.dequeue())
         assert self.scheduler.fail(task["id"])
 
-# 2019-01-09T19:07:03 update
+    def test_dequeue_empty_queue(self):
+        task = asyncio.run(self.scheduler.dequeue())
+        assert task is None
 
-# 2019-02-18T12:30:02 update
 
-# 2019-04-11T16:04:51 update
+class TestAtomicDequeue:
+    """Regression tests for worker claim races — issue #4977."""
 
-# 2019-04-17T16:25:46 update
+    def setup_method(self):
+        self.scheduler = TaskScheduler()
 
-# 2019-05-24T19:32:13 update
+    def test_dequeue_records_owner(self):
+        """Dequeue should record the worker ID on the claimed task."""
+        self.scheduler.enqueue({"type": "test"})
+        task = asyncio.run(self.scheduler.dequeue(worker_id="worker-1"))
+        assert task is not None
+        assert task["owner"] == "worker-1"
+        assert task["claimed_at"] is not None
 
-# 2019-07-02T12:54:25 update
+    def test_dequeue_increments_attempt(self):
+        """Each dequeue should increment the attempt counter."""
+        self.scheduler.enqueue({"type": "test"})
+        task = asyncio.run(self.scheduler.dequeue(worker_id="worker-1"))
+        assert task["attempt"] == 1
+        assert task["revision"] == 1
 
-# 2019-07-03T20:37:00 update
+    def test_dequeue_prevents_double_claim(self):
+        """Same task should not be returned by two concurrent dequeues."""
+        self.scheduler.enqueue({"type": "test"})
+        task1 = asyncio.run(self.scheduler.dequeue(worker_id="worker-1"))
+        task2 = asyncio.run(self.scheduler.dequeue(worker_id="worker-2"))
+        assert task1 is not None
+        assert task2 is None  # Second dequeue should get nothing
 
-# 2019-08-21T19:37:17 update
+    def test_concurrent_dequeue_no_race(self):
+        """Concurrent dequeue calls should not produce duplicate claims."""
+        # Enqueue 5 tasks
+        for i in range(5):
+            self.scheduler.enqueue({"type": f"task-{i}"})
 
-# 2019-10-18T10:30:31 update
+        claimed_tasks = []
 
-# 2019-10-25T09:01:38 update
+        async def worker(wid):
+            for _ in range(5):
+                task = await self.scheduler.dequeue(worker_id=wid)
+                if task:
+                    claimed_tasks.append((wid, task["id"]))
 
-# 2019-10-29T12:59:34 update
+        async def run_concurrent():
+            await asyncio.gather(
+                worker("worker-A"),
+                worker("worker-B"),
+                worker("worker-C"),
+            )
 
-# 2019-11-05T10:07:06 update
+        asyncio.run(run_concurrent())
 
-# 2019-11-11T10:43:52 update
+        # Each task should be claimed exactly once
+        task_ids = [tid for _, tid in claimed_tasks]
+        assert len(task_ids) == len(set(task_ids)), "Duplicate task claims detected!"
+        assert len(claimed_tasks) == 5  # All 5 tasks claimed
 
-# 2020-01-17T13:40:02 update
+    def test_fail_releases_ownership(self):
+        """Failed task should have owner cleared before re-enqueue."""
+        self.scheduler.enqueue({"type": "test"})
+        task = asyncio.run(self.scheduler.dequeue(worker_id="worker-1"))
+        task_id = task["id"]
+        assert task["owner"] == "worker-1"
 
-# 2020-02-07T14:06:34 update
+        self.scheduler.fail(task_id)
 
-# 2020-04-03T08:53:40 update
+        # Re-dequeue should work with new owner
+        task2 = asyncio.run(self.scheduler.dequeue(worker_id="worker-2"))
+        assert task2 is not None
+        assert task2["id"] == task_id
+        assert task2["owner"] == "worker-2"
+        assert task2["retries"] == 1
+        assert task2["attempt"] == 2  # Attempt incremented on re-dequeue
 
-# 2020-04-06T19:36:29 update
+    def test_complete_removes_claim(self):
+        """Completed task should be fully released from tracking."""
+        self.scheduler.enqueue({"type": "test"})
+        task = asyncio.run(self.scheduler.dequeue(worker_id="worker-1"))
+        task_id = task["id"]
 
-# 2020-05-12T11:51:05 update
+        assert self.scheduler.complete(task_id)
+        assert self.scheduler.get_in_flight(task_id) is None
+        assert self.scheduler.get_claimed_owner(task_id) is None
 
-# 2020-08-17T08:37:15 update
+    def test_fail_exhausted_retries(self):
+        """Task should not be re-enqueued after max retries."""
+        self.scheduler.enqueue({"type": "test"})
+        task = asyncio.run(self.scheduler.dequeue(worker_id="worker-1"))
+        task_id = task["id"]
 
-# 2020-09-15T10:39:38 update
+        # Fail 3 times (max_retries)
+        for i in range(3):
+            self.scheduler.fail(task_id)
+            if i < 2:
+                task = asyncio.run(self.scheduler.dequeue(worker_id=f"worker-{i+2}"))
+                if task:
+                    task_id = task["id"]
 
-# 2020-10-06T11:26:19 update
+        # After max retries, fail should return False
+        assert self.scheduler.fail(task_id) is False
 
-# 2020-10-21T13:32:43 update
+    def test_dequeue_sets_revision(self):
+        """Revision should track the lifecycle version of the task."""
+        self.scheduler.enqueue({"type": "test"})
+        task = asyncio.run(self.scheduler.dequeue(worker_id="worker-1"))
+        assert task["revision"] == 1
 
-# 2020-12-14T18:18:36 update
+        self.scheduler.fail(task["id"])
+        task2 = asyncio.run(self.scheduler.dequeue(worker_id="worker-2"))
+        assert task2["revision"] == 2  # Revision incremented on re-dequeue
 
-# 2020-12-23T17:15:03 update
-
-# 2021-01-25T16:29:00 update
-
-# 2021-02-23T11:23:50 update
-
-# 2021-03-19T12:21:19 update
-
-# 2021-07-29T18:48:25 update
-
-# 2021-08-25T12:46:58 update
-
-# 2021-09-09T16:27:13 update
-
-# 2021-12-16T12:05:30 update
-
-# 2022-05-07T14:05:12 update
-
-# 2022-07-18T20:52:29 update
-
-# 2022-07-31T18:42:26 update
-
-# 2022-09-09T13:10:08 update
-
-# 2023-01-04T15:16:57 update
-
-# 2023-01-17T14:49:04 update
-
-# 2023-02-15T13:51:30 update
-
-# 2023-03-08T09:15:53 update
-
-# 2023-03-23T16:32:20 update
-
-# 2023-03-28T09:32:01 update
-
-# 2023-05-05T17:28:22 update
-
-# 2023-06-01T08:13:52 update
-
-# 2023-06-20T09:58:10 update
-
-# 2023-07-04T16:14:34 update
-
-# 2023-07-17T20:49:40 update
-
-# 2023-12-26T11:49:18 update
-
-# 2024-05-27T11:00:06 update
-
-# 2024-07-04T08:53:03 update
-
-# 2024-07-18T16:19:02 update
-
-# 2024-08-07T09:35:35 update
-
-# 2024-08-22T14:32:14 update
-
-# 2025-05-20T14:19:23 update
-
-# 2025-07-17T17:54:48 update
-
-# 2025-07-28T13:06:30 update
-
-# 2025-12-22T19:05:25 update
-
-# 2026-01-08T18:43:02 update
-
-# 2026-01-12T16:53:28 update
-
-# 2026-04-16T16:58:23 update
+    def test_audit_fields_present(self):
+        """All audit fields should be present on dequeued task."""
+        self.scheduler.enqueue({"type": "test"})
+        task = asyncio.run(self.scheduler.dequeue(worker_id="worker-1"))
+        assert "owner" in task
+        assert "claimed_at" in task
+        assert "attempt" in task
+        assert "revision" in task
+        assert "retries" in task
+        assert "enqueued_at" in task
