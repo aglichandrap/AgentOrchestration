@@ -153,3 +153,58 @@ class TestTaskScheduler:
 # 2026-01-12T16:53:28 update
 
 # 2026-04-16T16:58:23 update
+
+
+import asyncio
+class TestRetentionLabels:
+    """Tests for storage retention labels — issue #5008."""
+
+    def setup_method(self):
+        self.scheduler = TaskScheduler()
+
+    def test_enqueue_adds_retention(self):
+        """Enqueued tasks should have retention metadata."""
+        self.scheduler.enqueue({"type": "test"})
+        task = asyncio.run(self.scheduler.dequeue())
+        assert "retention" in task
+        assert "owner" in task["retention"]
+        assert "purpose" in task["retention"]
+        assert "expires_at" in task["retention"]
+
+    def test_cleanup_expired(self):
+        """Expired in-flight tasks should be cleaned up."""
+        self.scheduler.enqueue({"type": "test"})
+        task = asyncio.run(self.scheduler.dequeue())
+        task_id = task["id"]
+
+        # Set very short TTL
+        self.scheduler.set_retention(task_id, owner="test", purpose="unit_test", ttl=0)
+        import time; time.sleep(0.01)
+
+        cleaned = self.scheduler.cleanup_expired()
+        assert cleaned >= 1
+        assert self.scheduler.get_in_flight(task_id) is None
+
+    def test_storage_report(self):
+        """Storage report should distinguish active and expired."""
+        self.scheduler.enqueue({"type": "active"})
+        self.scheduler.enqueue({"type": "expired"})
+        t1 = asyncio.run(self.scheduler.dequeue())
+        t2 = asyncio.run(self.scheduler.dequeue())
+
+        # Set one as expired
+        self.scheduler.set_retention(t2["id"], owner="test", purpose="expire_me", ttl=0)
+        import time; time.sleep(0.01)
+
+        report = self.scheduler.get_storage_report()
+        assert report["active_count"] >= 1
+        assert report["expired_count"] >= 1
+
+    def test_set_retention(self):
+        """set_retention should update labels on a task."""
+        self.scheduler.enqueue({"type": "test"})
+        task = asyncio.run(self.scheduler.dequeue())
+        self.scheduler.set_retention(task["id"], owner="worker-1", purpose="cleanup_test", ttl=60)
+        info = self.scheduler.get_retention_info(task["id"])
+        assert info["owner"] == "worker-1"
+        assert info["purpose"] == "cleanup_test"
