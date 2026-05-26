@@ -135,3 +135,60 @@ class TestConfig:
 # 2026-02-11T19:28:37 update
 
 # 2026-04-17T10:00:53 update
+
+import pytest
+from src.common.config import Config
+
+
+class TestConfigKeyValidation:
+    """Regression tests for empty dotted config keys — issue #4994."""
+
+    def test_empty_key_raises(self):
+        config = Config()
+        with pytest.raises(ValueError, match="empty"):
+            config.get("")
+
+    def test_empty_segment_raises(self):
+        config = Config()
+        with pytest.raises(ValueError, match="empty segment"):
+            config.get("foo..bar")
+
+    def test_leading_dot_raises(self):
+        config = Config()
+        with pytest.raises(ValueError, match="empty segment"):
+            config.get(".foo.bar")
+
+    def test_trailing_dot_raises(self):
+        config = Config()
+        with pytest.raises(ValueError, match="empty segment"):
+            config.get("foo.bar.")
+
+    def test_multiple_dots_raises(self):
+        config = Config()
+        with pytest.raises(ValueError, match="empty segment"):
+            config.get("foo...bar")
+
+    def test_set_empty_key_raises(self):
+        config = Config()
+        with pytest.raises(ValueError, match="empty"):
+            config.set("", "value")
+
+    def test_set_empty_segment_raises(self):
+        config = Config()
+        with pytest.raises(ValueError, match="empty segment"):
+            config.set("foo..bar", "value")
+
+    def test_valid_key_works(self):
+        config = Config()
+        config.set("foo.bar.baz", "test")
+        assert config.get("foo.bar.baz") == "test"
+
+    def test_single_segment_works(self):
+        config = Config()
+        config.set("key", "value")
+        assert config.get("key") == "value"
+
+    def test_whitespace_in_segment_raises(self):
+        config = Config()
+        with pytest.raises(ValueError, match="whitespace"):
+            config.get("foo .bar")
